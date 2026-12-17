@@ -6,6 +6,7 @@
 <title>InstaEats · Project Portal</title>
 <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,700;0,900;1,400&family=Outfit:wght@300;400;500;600&family=DM+Mono:wght@300;400&display=swap" rel="stylesheet">
 <script src="https://accounts.google.com/gsi/client" async defer></script>
+<script src="auth.js"></script>
 <style>
 *{margin:0;padding:0;box-sizing:border-box;}
 :root{
@@ -842,15 +843,8 @@ body.searching .subsection.search-match{display:block;}
 
 <script>
 // ═══════════════════════════════════════════
-//  CONFIG — replace with your OAuth Client ID
+//  CONFIG (Google client ID and scopes live in auth.js)
 // ═══════════════════════════════════════════
-const CLIENT_ID = '684218850568-21bastqd5tngccqokntoi99skhcgs9te.apps.googleusercontent.com';
-const SCOPE = [
-  'https://www.googleapis.com/auth/drive.readonly',
-  'https://www.googleapis.com/auth/drive.file',
-  'https://www.googleapis.com/auth/spreadsheets',
-  'https://www.googleapis.com/auth/documents'
-].join(' ');
 
 const ROOT_FOLDER_ID = '1lmFd8f5JIH16YxaCUmKv82uq1K89DtP8';
 
@@ -906,8 +900,7 @@ function fileUrl(id, mime){
 // ══════════════════════════════════════════════
 //  STATE
 // ══════════════════════════════════════════════
-let token = null;
-let tokenClient = null;
+let token = null; // mirrors IEAuth.token
 let _signInInProgress = false;
 let openKey = null;
 let allDocs = [];
@@ -921,9 +914,7 @@ const LS_STRUCT   = 'ie_structure';
 const DOC_TTL     = 30 * 60 * 1000;
 const STRUCT_TTL  = 5  * 60 * 1000;
 
-function saveAuth(r,u){ localStorage.setItem(LS_AUTH, JSON.stringify({access_token:r.access_token, expires_at:Date.now()+(r.expires_in-60)*1000, user:u})); }
 function loadAuth(){ try{ return JSON.parse(localStorage.getItem(LS_AUTH)||'null'); }catch(e){return null;} }
-function clearAuth(){ localStorage.removeItem(LS_AUTH); }
 
 function saveStruct(sections){ localStorage.setItem(LS_STRUCT, JSON.stringify({sections, savedAt:Date.now()})); }
 function loadStruct(){ try{ return JSON.parse(localStorage.getItem(LS_STRUCT)||'null'); }catch(e){return null;} }
@@ -989,214 +980,72 @@ setTimeout(()=>{ hideBuildOverlay(); }, 12000);
 })();
 
 // ══════════════════════════════════════════════
-//  TOKEN REFRESH — robust retry loop
-//  FIX: replaces the old single-shot setTimeout with a cancellable,
-//  retrying scheduler that keeps the session alive indefinitely.
+//  AUTH — shared sign-in and token refresh live in auth.js
 // ══════════════════════════════════════════════
-let _refreshTimer = null;
+async function ensureFreshToken(){ return IEAuth.ensureFresh(); }
 
-function scheduleRefresh(ms){
-  if(_refreshTimer){ clearTimeout(_refreshTimer); _refreshTimer = null; }
-  _refreshTimer = setTimeout(async ()=>{
-    _refreshTimer = null;
-    if(!tokenClient || !token) return;
-    console.info('[Portal] Proactive token refresh…');
-    const ok = await silentTokenRefresh();
-    if(ok){
-      scheduleRefresh((3600 - 300) * 1000);
-    } else {
-      scheduleRefresh(60 * 1000);
-    }
-  }, Math.max(0, ms));
-}
-
-// Silent token refresh — no popup, resolves true/false
-function silentTokenRefresh(){
-  return new Promise(resolve=>{
-    if(!tokenClient){ resolve(false); return; }
-    const origCb = tokenClient._callback;
-    const origErr = tokenClient._error_callback;
-    const done = (ok)=>{
-      tokenClient._callback = origCb;
-      tokenClient._error_callback = origErr;
-      resolve(ok);
-    };
-    tokenClient._callback = (resp)=>{
-      if(resp.error || !resp.access_token){ done(false); return; }
-      token = resp.access_token;
-      const saved = loadAuth();
-      saveAuth(resp, saved?.user||{});
-      done(true);
-    };
-    tokenClient._error_callback = (e)=>{
-      console.warn('[Portal] Silent refresh error_callback:', e);
-      done(false);
-    };
-    try{ tokenClient.requestAccessToken({prompt:'none'}); }
-    catch(e){ done(false); }
-  });
-}
-
-// Ensure token is fresh before a write — silently refreshes if expiring within 5 min
-async function ensureFreshToken(){
-  const saved = loadAuth();
-  if(saved && saved.expires_at > Date.now() + 5 * 60 * 1000) return true;
-  return await silentTokenRefresh();
-}
-
-// ══════════════════════════════════════════════
-//  AUTH BOOT
-// ══════════════════════════════════════════════
-function gsiReady(){
-  if(CLIENT_ID.startsWith('YOUR_')){
-    setStatus('err','Add your Google Client ID');
-    hideBuildOverlay();
-    return;
-  }
-
-  tokenClient = google.accounts.oauth2.initTokenClient({
-    client_id: CLIENT_ID,
-    scope: SCOPE,
-    callback: onToken,
-    // FIX: error_callback — distinguish transient errors from genuine sign-out
-    error_callback: (e)=>{
-      _signInInProgress = false;
-      console.warn('[Portal] GSI error_callback', e);
-      hideBuildOverlay();
-      // Popup was closed / never opened — not a token error, just ignore
-      if(e.type === 'popup_closed' || e.type === 'popup_failed_to_open') return;
-      if(!token){
-        // No existing token and silent refresh failed — go to signed-out UI
-        clearAuth();
-        applySignedOutUI();
-      } else {
-        // We still have a valid token — the error_callback fired from a background
-        // silent refresh attempt. The scheduleRefresh timer will retry automatically.
-        console.warn('[Portal] Silent refresh error_callback with live token — timer will retry');
-      }
-    }
-  });
-
-  const savedAuth = loadAuth();
+async function gsiReady(){
   const savedStruct = loadStruct();
-
   if(savedStruct && savedStruct.sections){
     buildPortalFromStructure(savedStruct.sections, /*fromCache=*/true);
     restoreDocCache();
   }
 
-  if(savedAuth && savedAuth.user){
-    applyUserUI(savedAuth.user);
-    if(savedAuth.expires_at > Date.now()+10000){
-      token = savedAuth.access_token;
-      // Also treat structs built by old code (no isShortcut field) as stale so
-      // shortcut target metadata gets fetched on the very first load after this deploy.
-      const structMissingShortcutMeta = savedStruct?.sections?.some(s=>
-        s.docs?.some(d=> d.key!=='roadmap' && d.type!=='local' && d.isShortcut===undefined)
-      );
-      // Invalidate cache if it predates nested-folder support (no subfolders field)
-      const structMissingSubfolders = savedStruct?.sections?.some(s=> s.subfolders === undefined);
-      const structStale = !savedStruct || (Date.now()-savedStruct.savedAt) > STRUCT_TTL || structMissingShortcutMeta || structMissingSubfolders;
-      if(structStale){
-        setBuildMsg('Refreshing portal structure…');
-        scanDriveAndBuild().then(()=>{ hideBuildOverlay(); backgroundRefreshDocs(); });
-      } else {
-        hideBuildOverlay();
-        backgroundRefreshDocs();
-      }
-      // Schedule refresh for ~5 min before expiry
-      scheduleRefresh(savedAuth.expires_at - Date.now() - 300000);
-      setStatus('ok', savedStruct ? 'Signed in — refreshing…' : 'Signed in — loading…');
+  const { signedIn, user } = await IEAuth.init({
+    tag: 'Portal',
+    onToken: (t, u, { first })=>{ token = t; if(first) onFirstToken(u); },
+    onSignOut: ()=>{ if(token){ token = null; doSignOut(); } }
+  });
+  token = IEAuth.token;
+
+  if(signedIn){
+    applyUserUI(user);
+    // Also treat structs built by old code (no isShortcut field) as stale so
+    // shortcut target metadata gets fetched on the very first load after this deploy.
+    const structMissingShortcutMeta = savedStruct?.sections?.some(s=>
+      s.docs?.some(d=> d.key!=='roadmap' && d.type!=='local' && d.isShortcut===undefined)
+    );
+    // Invalidate cache if it predates nested-folder support (no subfolders field)
+    const structMissingSubfolders = savedStruct?.sections?.some(s=> s.subfolders === undefined);
+    const structStale = !savedStruct || (Date.now()-savedStruct.savedAt) > STRUCT_TTL || structMissingShortcutMeta || structMissingSubfolders;
+    if(structStale){
+      setBuildMsg('Refreshing portal structure…');
+      scanDriveAndBuild().then(()=>{ hideBuildOverlay(); backgroundRefreshDocs(); });
     } else {
-      // Token already expired — show sign-in
-      clearAuth();
       hideBuildOverlay();
-      applySignedOutUI();
+      backgroundRefreshDocs();
     }
+    setStatus('ok', savedStruct ? 'Signed in — refreshing…' : 'Signed in — loading…');
   } else {
     hideBuildOverlay();
-    setStatus('','Not signed in');
+    applySignedOutUI();
   }
 }
 
-function doSignIn(){
+async function doSignIn(){
   if(_signInInProgress) return; // prevent double-fire while popup is open
-  if(!tokenClient){
-    const btns = document.querySelectorAll('.csi-btn');
-    btns.forEach(b=>{ b.disabled=true; b.style.opacity='.6'; b.textContent='Loading…'; });
-    let waited = 0;
-    const poll = setInterval(()=>{
-      waited += 250;
-      if(tokenClient){
-        clearInterval(poll);
-        btns.forEach(b=>{ b.disabled=false; b.style.opacity=''; b.innerHTML=`<svg width="18" height="18" viewBox="0 0 24 24"><path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#fff"/><path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#fff"/><path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l3.66-2.84z" fill="#fff"/><path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.47 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#fff"/></svg>Sign in with Google`; });
-        doSignIn();
-      } else if(waited >= 8000){
-        clearInterval(poll);
-        btns.forEach(b=>{ b.disabled=false; b.style.opacity=''; b.textContent='Sign in with Google'; });
-        const errEl = document.getElementById('csiError');
-        if(errEl){ errEl.textContent = 'Could not load Google Sign-In. Check your network or disable any ad blocker, then refresh.'; errEl.style.display='block'; }
-      }
-    }, 250);
-    return;
-  }
   _signInInProgress = true;
+  const btns = document.querySelectorAll('.csi-btn');
+  btns.forEach(b=>{ b.disabled=true; b.style.opacity='.6'; });
   setStatus('loading','Signing in…');
-  tokenClient.requestAccessToken({prompt:''});
+  const ok = await IEAuth.signIn();
+  btns.forEach(b=>{ b.disabled=false; b.style.opacity=''; });
+  _signInInProgress = false;
+  if(!ok && !(window.google && google.accounts)){
+    const errEl = document.getElementById('csiError');
+    if(errEl){ errEl.textContent = 'Could not load Google Sign-In. Check your network or disable any ad blocker, then refresh.'; errEl.style.display='block'; }
+  }
 }
 
-async function onToken(resp){
-  _signInInProgress = false;
-  // FIX: distinguish between errors that require user action vs transient errors
-  if(resp.error){
-    const requiresUserAction = ['interaction_required','access_denied','immediate_failed'].includes(resp.error);
-    if(requiresUserAction){
-      // Session expired or revoked — user must sign in again
-      console.info('[Portal] Token refresh requires user action:', resp.error);
-      clearAuth();
-      token = null;
-      hideBuildOverlay();
-      applySignedOutUI();
-    } else {
-      // Transient error (network blip, rate limit, etc.)
-      // Keep the current token alive if we have one and retry later
-      console.warn('[Portal] Token refresh transient error:', resp.error, '— retrying in 2 min');
-      hideBuildOverlay();
-      if(token){
-        // Still have a working token — just reschedule refresh, don't sign out
-        setStatus('', 'Session refresh pending…');
-        scheduleRefresh(120 * 1000);
-      } else {
-        setStatus('err', 'Sign-in failed — please retry');
-      }
-    }
-    return;
-  }
-
-  const wasSignedIn = !!token;
-  token = resp.access_token;
-  const saved = loadAuth();
-  const u = saved?.user || await gfetch('https://www.googleapis.com/oauth2/v3/userinfo').then(r=>r.json()).catch(()=>null);
-  saveAuth(resp, u);
+// First token after being signed out: build the portal from Drive
+async function onFirstToken(u){
   applyUserUI(u);
-
-  // Schedule next refresh 5 min before this token expires
-  scheduleRefresh((resp.expires_in - 300) * 1000);
-
-  if(!wasSignedIn){
-    setStatus('loading','Scanning Drive…');
-    setBuildMsg('Reading your Google Drive…');
-    await scanDriveAndBuild();
-    hideBuildOverlay();
-    setStatus('ok','Signed in — loading documents…');
-    await fetchAllDocs();
-  } else {
-    const savedStruct = loadStruct();
-    const structStale = !savedStruct || (Date.now()-savedStruct.savedAt) > STRUCT_TTL;
-    if(structStale){ await scanDriveAndBuild(); }
-    hideBuildOverlay();
-    backgroundRefreshDocs();
-  }
+  setStatus('loading','Scanning Drive…');
+  setBuildMsg('Reading your Google Drive…');
+  await scanDriveAndBuild();
+  hideBuildOverlay();
+  setStatus('ok','Signed in — loading documents…');
+  await fetchAllDocs();
 }
 
 function applyUserUI(u){
@@ -1218,11 +1067,9 @@ function applySignedOutUI(){
 }
 
 function doSignOut(){
-  if(token) google.accounts.oauth2.revoke(token,()=>{});
+  IEAuth.signOut();
   token=null;
-  // Cancel any pending refresh
-  if(_refreshTimer){ clearTimeout(_refreshTimer); _refreshTimer=null; }
-  clearAuth(); clearDocCache(); localStorage.removeItem(LS_STRUCT);
+  clearDocCache(); localStorage.removeItem(LS_STRUCT);
   Object.keys(cache).forEach(k=>delete cache[k]);
   document.getElementById('sectionsRoot').innerHTML='';
   document.getElementById('recentSection').style.display='none';
@@ -1826,7 +1673,7 @@ async function loadDoc(doc){
   }
 }
 
-function gfetch(url,opts={}){ return fetch(url,{...opts,headers:{Authorization:'Bearer '+token,...(opts.headers||{})}}); }
+function gfetch(url,opts={}){ return IEAuth.fetch(url,opts); }
 function loadScript(src){ return new Promise((res,rej)=>{ const s=document.createElement('script');s.src=src;s.onload=res;s.onerror=rej;document.head.appendChild(s); }); }
 
 function docHtml(raw){
@@ -1868,7 +1715,7 @@ function renderModal(key){
   if(!doc) return;
 
   if(doc.type==='local'){
-    mb.innerHTML=`<iframe src="${doc.url}" sandbox="allow-same-origin allow-scripts allow-forms"></iframe>`;
+    mb.innerHTML=`<iframe src="${doc.url}" sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox"></iframe>`;
     return;
   }
   if(doc.type==='pdf'){
@@ -2688,27 +2535,10 @@ async function backgroundDataCheck(){
   updateSyncIndicator();
 }
 
-// ── Visibility: silently refresh token on tab resume ──
+// ── Visibility: check for new data on tab resume (auth.js handles the token) ──
 document.addEventListener('visibilitychange', async ()=>{
-  if(document.visibilityState !== 'visible' || !tokenClient) return;
-  // Always re-read expiry from localStorage — in-memory token may be stale after suspension
-  const saved = loadAuth();
-  if(!saved || !token) return; // not signed in
-  if(saved.expires_at <= Date.now() + 30000){
-    // Token expired or expiring imminently — refresh silently
-    console.info('[Portal] Tab resumed — token expired, refreshing…');
-    const ok = await silentTokenRefresh();
-    if(ok){
-      _lastPortalRefresh = 0;
-      await backgroundDataCheck();
-    } else {
-      clearAuth(); token = null; applySignedOutUI();
-    }
-  } else {
-    // Token still valid — sync in-memory token from storage and check for new data
-    token = saved.access_token;
-    await backgroundDataCheck();
-  }
+  if(document.visibilityState !== 'visible' || !token) return;
+  await backgroundDataCheck();
 });
 
 
@@ -3313,15 +3143,8 @@ async function todoDrop(e, targetEl){
   }
 }
 
-// Boot — wait for GIS to load then call gsiReady()
-(async function(){
-  let attempts = 0;
-  while(typeof google === 'undefined' || !google.accounts){
-    await new Promise(r => setTimeout(r, 100));
-    if(++attempts > 50){ console.error('[Portal] GIS failed to load'); return; }
-  }
-  gsiReady();
-})();
+// Boot
+gsiReady();
 </script>
 
 <!-- CHANGELOG OVERLAY -->

@@ -567,18 +567,11 @@ footer{position:relative;z-index:10;border-top:1px solid rgba(232,121,106,0.15);
 </footer>
 
 <script src="https://accounts.google.com/gsi/client" async defer></script>
+<script src="auth.js"></script>
 <script>
 // ─────────────────────────────────────────────────────────────
 // CONFIG
 // ─────────────────────────────────────────────────────────────
-const CLIENT_ID = '684218850568-21bastqd5tngccqokntoi99skhcgs9te.apps.googleusercontent.com';
-const SCOPES = [
-  'https://www.googleapis.com/auth/drive.readonly',
-  'https://www.googleapis.com/auth/drive.file',
-  'https://www.googleapis.com/auth/spreadsheets',
-  'https://www.googleapis.com/auth/documents'
-].join(' ');
-const LS_AUTH       = 'ie_auth';
 const LS_SHEET_ID   = 'ie_roadmap_sheet_id';
 let SHEET_NAME = null; // resolved dynamically
 // ─── SET YOUR SHEET ID HERE ───────────────────────────────────────────────
@@ -590,8 +583,7 @@ const HARDCODED_SHEET_ID = '1Mww5az9g9-TVDEaXRUuvYvA7_C_LZqmz6FYD_DEAsuE';
 const COL = {phase_id:0,phase_name:1,phase_layout:2,section_title:3,section_pill:4,item_icon:5,item_title:6,item_desc:7,item_status:8,item_ctaUrl:9};
 const HEADERS = ['phase_id','phase_name','phase_layout','section_title','section_pill','item_icon','item_title','item_desc','item_status','item_ctaUrl'];
 
-let token = null;
-let tokenClient = null;
+let token = null; // mirrors IEAuth.token
 let sheetId = HARDCODED_SHEET_ID;
 let roadmapData = null; // { phases: [...] }
 let isReadOnly = false;
@@ -704,137 +696,37 @@ function populatePillSelect(){
 }
 
 // ─────────────────────────────────────────────────────────────
-// AUTH
+// AUTH — shared sign-in and token refresh live in auth.js
 // ─────────────────────────────────────────────────────────────
-function loadAuth(){ try{ return JSON.parse(localStorage.getItem(LS_AUTH)||'null'); }catch(e){return null;} }
-function saveAuthLocal(r,u){ localStorage.setItem(LS_AUTH,JSON.stringify({access_token:r.access_token,expires_at:Date.now()+(r.expires_in-60)*1000,user:u})); }
-
-function gfetch(url,opts={}){ return fetch(url,{...opts,headers:{Authorization:'Bearer '+token,...(opts.headers||{})}}); }
-
-let _refreshTimer = null;
-function scheduleRefresh(ms){
-  if(_refreshTimer){ clearTimeout(_refreshTimer); _refreshTimer = null; }
-  _refreshTimer = setTimeout(async ()=>{
-    _refreshTimer = null;
-    if(!tokenClient || !token) return;
-    const ok = await silentTokenRefresh();
-    if(ok){
-      // Schedule next refresh ~2 min before next expiry (tokens last 3600s)
-      scheduleRefresh((3600 - 120) * 1000);
-    }
-  }, Math.max(0, ms));
-}
-
-// Silent token refresh — no popup, resolves true/false
-function silentTokenRefresh(){
-  return new Promise(resolve=>{
-    if(!tokenClient){ resolve(false); return; }
-    const origCb = tokenClient._callback;
-    const origErr = tokenClient._error_callback;
-    const done = (ok)=>{
-      tokenClient._callback = origCb;
-      tokenClient._error_callback = origErr;
-      resolve(ok);
-    };
-    tokenClient._callback = (resp)=>{
-      if(resp.error || !resp.access_token){ done(false); return; }
-      token = resp.access_token;
-      const saved = loadAuth();
-      saveAuthLocal(resp, saved?.user||{});
-      done(true);
-    };
-    tokenClient._error_callback = ()=>{ done(false); };
-    try{ tokenClient.requestAccessToken({prompt:'none'}); }
-    catch(e){ done(false); }
-  });
-}
-
-// Ensure the token is fresh before a write — refreshes silently if expiring within 5 min
-async function ensureFreshToken(){
-  const saved = loadAuth();
-  if(!saved || saved.expires_at > Date.now() + 5 * 60 * 1000) return true; // still good
-  return await silentTokenRefresh();
-}
+function gfetch(url,opts={}){ return IEAuth.fetch(url,opts); }
+async function ensureFreshToken(){ return IEAuth.ensureFresh(); }
 
 function showLoginOverlay(){ document.getElementById('loginOverlay').classList.add('visible'); }
 function hideLoginOverlay(){ document.getElementById('loginOverlay').classList.remove('visible'); }
 function hideLoading(){ document.getElementById('loading').classList.add('hidden'); }
 
 let _signInInProgress = false;
-
-function doSignIn(){
+async function doSignIn(){
   if(_signInInProgress) return; // prevent double-fire
-  if(!tokenClient){
-    // GIS not ready yet — poll until it is (up to 8 s)
-    const btn = document.querySelector('.csi-btn');
-    if(btn){ btn.disabled=true; btn.style.opacity='.6'; btn.textContent='Loading…'; }
-    let waited = 0;
-    const poll = setInterval(()=>{
-      waited += 250;
-      if(tokenClient){
-        clearInterval(poll);
-        if(btn){ btn.disabled=false; btn.style.opacity=''; btn.innerHTML=`<svg viewBox="0 0 24 24"><path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#fff"/><path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#fff"/><path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l3.66-2.84z" fill="#fff"/><path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.47 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#fff"/></svg>Sign in with Google`; }
-        doSignIn();
-      } else if(waited >= 8000){
-        clearInterval(poll);
-        if(btn){ btn.disabled=false; btn.style.opacity=''; btn.textContent='Sign in with Google'; }
-        const errEl = document.getElementById('csiError');
-        if(errEl){ errEl.textContent='Could not load Google Sign-In. Check your network or disable any ad blocker, then refresh.'; errEl.style.display='block'; }
-      }
-    }, 250);
-    return;
-  }
   _signInInProgress = true;
-  tokenClient.requestAccessToken({prompt:''});
-}
-
-function initTokenClient(){
-  tokenClient = google.accounts.oauth2.initTokenClient({
-    client_id: CLIENT_ID,
-    scope: SCOPES,
-    callback: async(resp)=>{
-      _signInInProgress = false;
-      if(resp.error){
-        // User dismissed the popup or an auth error occurred — just stay on login screen, don't loop
-        console.warn('[Roadmap] Token callback error:', resp.error);
-        return;
-      }
-      const wasSignedIn = !!token;
-      token = resp.access_token;
-      const saved = loadAuth();
-      const u = saved?.user || await gfetch('https://www.googleapis.com/oauth2/v3/userinfo').then(r=>r.json()).catch(()=>null);
-      if(u) saveAuthLocal(resp, u);
-      // Schedule proactive token refresh ~55 min from now (tokens last 60 min)
-      scheduleRefresh((resp.expires_in ? resp.expires_in - 300 : 3300) * 1000);
-      if(!wasSignedIn){
-        hideLoginOverlay();
-        await initSheet();
-      } else {
-        _lastDataFetch = 0;
-        await backgroundRefreshData();
-      }
-    },
-    error_callback:(e)=>{
-      _signInInProgress = false;
-      console.warn('[Roadmap] GSI error_callback:', e);
-      // Popup closed or failed — do NOT re-show or loop; user is already on the login screen
-      if(e.type==='popup_closed'||e.type==='popup_failed_to_open') return;
-      // Any other error: only reset to login if we have no live token
-      if(!token) showLoginOverlay();
-    }
-  });
+  const btn = document.querySelector('.csi-btn');
+  if(btn){ btn.disabled=true; btn.style.opacity='.6'; }
+  await IEAuth.signIn();
+  if(btn){ btn.disabled=false; btn.style.opacity=''; }
+  _signInInProgress = false;
 }
 
 async function boot(){
-  let attempts = 0;
-  while(typeof google==='undefined'||!google.accounts){
-    await new Promise(r=>setTimeout(r,100));
-    if(++attempts>50){ hideLoading(); showLoginOverlay(); return; }
-  }
-  initTokenClient();
-  const saved = loadAuth();
-  if(saved && saved.access_token && saved.expires_at > Date.now()+10000){
-    token = saved.access_token;
+  const { signedIn } = await IEAuth.init({
+    tag: 'Roadmap',
+    onToken: async (t, u, { first })=>{
+      token = t;
+      if(first){ hideLoginOverlay(); await initSheet(); }
+    },
+    onSignOut: ()=>{ token = null; showLoginOverlay(); }
+  });
+  token = IEAuth.token;
+  if(signedIn){
     hideLoginOverlay();
     await initSheet();
   } else {
@@ -1039,26 +931,12 @@ function schedSave(){
 async function doSave(){
   if(isReadOnly) return;
   try{
-    // Proactively refresh token if it's expiring soon
-    await ensureFreshToken();
+    // gfetch waits for a reconnect and retries if the token has expired
     const ok = await writeSheetData(roadmapData);
     if(ok){ showSaveIndicator('saved'); return; }
-    // Non-ok but no exception — surface as error
     showSaveError();
   }catch(e){
-    if(e.status===401||e.status===403){
-      // Token expired mid-session — try a silent refresh then retry once
-      const refreshed = await silentTokenRefresh();
-      if(refreshed){
-        try{
-          const ok = await writeSheetData(roadmapData);
-          if(ok){ showSaveIndicator('saved'); return; }
-        }catch(e2){}
-      }
-      // Refresh failed or retry failed — fall through to error
-      showSaveError();
-      return;
-    }
+    console.error('Save failed', e);
     showSaveError();
   }
 }
@@ -1743,14 +1621,6 @@ document.getElementById('sectionModal').addEventListener('click',e=>{ if(e.targe
 // Boot!
 window.addEventListener('load', boot);
 
-// ── Visibility: silently refresh token on tab resume ──
-document.addEventListener('visibilitychange', ()=>{
-  if(document.visibilityState !== 'visible' || !token || !tokenClient) return;
-  const saved = loadAuth();
-  if(!saved || saved.expires_at <= Date.now() + 10000){
-    tokenClient.requestAccessToken({prompt:'none'});
-  }
-});
 </script>
 </body>
 </html>
