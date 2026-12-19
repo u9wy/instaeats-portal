@@ -406,6 +406,7 @@ footer{position:relative;z-index:10;border-top:1px solid rgba(232,121,106,0.15);
 .rm-action:hover{color:var(--cream);}
 .rm-action.rm-danger:hover{color:#f87171;background:rgba(248,113,113,0.08);}
 .rm-action:disabled{opacity:.4;cursor:not-allowed;background:transparent;}
+.rm-main-tag{margin-left:auto;flex-shrink:0;font-family:'DM Mono',monospace;font-size:9px;letter-spacing:.1em;color:var(--dim);border:1px solid var(--border);border-radius:4px;padding:1px 6px;}
 .rm-sep{height:1px;background:var(--border);margin:6px 4px;}
 body.readonly .rm-edit{display:none !important;}
 .rm-modal-note{font-size:12px;color:var(--dim);line-height:1.5;margin-top:-6px;}
@@ -568,6 +569,7 @@ body.readonly .rm-edit{display:none !important;}
         <div class="rm-list" id="rmList"></div>
         <div class="rm-sep rm-edit"></div>
         <button class="rm-action rm-edit" type="button" onclick="openRoadmapModal('new')">＋&nbsp; New roadmap from this one</button>
+        <button class="rm-action rm-edit" type="button" id="rmMainBtn" onclick="makeCurrentRoadmapMain()">★&nbsp; Make this the main roadmap</button>
         <button class="rm-action rm-edit" type="button" onclick="openRoadmapModal('rename')">✎&nbsp; Rename this roadmap</button>
         <button class="rm-action rm-edit rm-danger" type="button" id="rmDeleteBtn" onclick="deleteCurrentRoadmap()">✕&nbsp; Delete this roadmap</button>
       </div>
@@ -984,7 +986,6 @@ async function writeSheetData(data, tab = SHEET_NAME){
 // ─────────────────────────────────────────────────────────────
 // ROADMAPS — each roadmap is its own tab in the Google Sheet
 // ─────────────────────────────────────────────────────────────
-const LS_ROADMAP_TAB = 'ie_roadmap_tab';
 const RESERVED_TABS = ['PillLegend'];
 let roadmapTabs = []; // [{sheetId, title, index}] in sheet order
 
@@ -1028,15 +1029,15 @@ async function initRoadmapTabs(){
     await loadRoadmapTabs();
   }
   if(!roadmapTabs.length){ SHEET_NAME = null; return; }
-  const wanted = new URLSearchParams(location.search).get('roadmap') || localStorage.getItem(LS_ROADMAP_TAB);
+  // Open the roadmap named in the URL, otherwise the main one (the first roadmap tab in the Sheet)
+  const wanted = new URLSearchParams(location.search).get('roadmap');
   const found = wanted && roadmapTabs.find(t=>t.title===wanted || t.title.toLowerCase()===wanted.toLowerCase());
   setCurrentRoadmap((found || roadmapTabs[0]).title);
 }
 
-// Remember the roadmap, put it in the URL so it can be linked, and update the switcher
+// Put the roadmap in the URL so it can be linked, and update the switcher
 function setCurrentRoadmap(title){
   SHEET_NAME = title;
-  try{ localStorage.setItem(LS_ROADMAP_TAB, title); }catch(e){}
   try{
     const url = new URL(location.href);
     if(roadmapTabs[0] && title===roadmapTabs[0].title) url.searchParams.delete('roadmap');
@@ -1051,12 +1052,13 @@ function renderRoadmapSwitcher(){
   document.getElementById('rmName').textContent = SHEET_NAME || '…';
   document.getElementById('rmList').innerHTML = roadmapTabs.map((t,i)=>`
     <button class="rm-item${t.title===SHEET_NAME?' current':''}" type="button" role="menuitem" data-i="${i}">
-      <span class="rm-check">${t.title===SHEET_NAME?'✓':''}</span><span class="rm-item-name">${escHtml(t.title)}</span>
+      <span class="rm-check">${t.title===SHEET_NAME?'✓':''}</span><span class="rm-item-name">${escHtml(t.title)}</span>${i===0?'<span class="rm-main-tag">MAIN</span>':''}
     </button>`).join('');
   document.querySelectorAll('#rmList .rm-item').forEach(b=>{
     const t = roadmapTabs[+b.dataset.i];
     b.onclick = ()=>{ closeRoadmapMenu(); switchRoadmap(t.title); };
   });
+  document.getElementById('rmMainBtn').style.display = roadmapTabs[0] && roadmapTabs[0].title===SHEET_NAME ? 'none' : '';
   const del = document.getElementById('rmDeleteBtn');
   del.disabled = roadmapTabs.length <= 1;
   del.title = roadmapTabs.length <= 1 ? 'You need at least one roadmap' : '';
@@ -1152,6 +1154,20 @@ async function saveRoadmapModal(){
 }
 document.getElementById('rmModalName').addEventListener('keydown', e=>{ if(e.key==='Enter') saveRoadmapModal(); });
 document.getElementById('roadmapModal').addEventListener('click', e=>{ if(e.target===e.currentTarget) closeRoadmapModal(); });
+
+// The main roadmap is the first roadmap tab in the Sheet, so making one main moves its tab to the front
+async function makeCurrentRoadmapMain(){
+  closeRoadmapMenu();
+  const cur = currentTab();
+  if(!cur || roadmapTabs[0]===cur) return;
+  try{
+    await sheetsBatchUpdate([{updateSheetProperties:{properties:{sheetId:cur.sheetId, index:0}, fields:'index'}}]);
+    await loadRoadmapTabs();
+    setCurrentRoadmap(cur.title);
+  }catch(e){
+    alert('Could not make this the main roadmap: '+e.message);
+  }
+}
 
 async function deleteCurrentRoadmap(){
   closeRoadmapMenu();
