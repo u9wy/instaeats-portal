@@ -475,7 +475,7 @@ body.readonly .rm-edit{display:none !important;}
       </select>
     </div>
     <div class="modal-field">
-      <label>CALL TO ACTION URL <span style="font-size:9px;color:var(--dim)">(opens when item is marked Done)</span></label>
+      <label>CALL TO ACTION URL <span style="font-size:9px;color:var(--dim)">(shown while In Progress or Done; opens when marked Done)</span></label>
       <input type="url" id="mCtaUrl" placeholder="https://…">
     </div>
     <div class="modal-actions">
@@ -1340,10 +1340,13 @@ function buildTrackHeaderHtml(sec, pi, si, side){
   </div>`;
 }
 
+// The call-to-action link shows once an item is under way, not only when it's done
+function ctaVisibleFor(status){ return status==='done' || status==='inprogress'; }
+
 function buildTaskHtml(item, pi, si, ii, side=''){
   const statusClass = item.status||'todo';
   const taskClass = `task task-${getPillType(pi,si)} ${statusClass==='done'?'done':''}`;
-  const hasCta = item.ctaUrl && statusClass==='done';
+  const hasCta = item.ctaUrl && ctaVisibleFor(statusClass);
   const ctaBadge = hasCta
     ? `<a class="task-cta" href="${escHtml(item.ctaUrl)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">↗ View</a>`
     : `<a class="task-cta" href="#" style="display:none" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">↗ View</a>`;
@@ -1630,7 +1633,7 @@ function cycleStatus(pi, si, ii, e){
     // Refresh CTA badge visibility
     const cta = li.querySelector('.task-cta');
     if(cta){
-      if(item.status==='done' && item.ctaUrl){
+      if(ctaVisibleFor(item.status) && item.ctaUrl){
         cta.href = item.ctaUrl;
         cta.style.display = 'inline-flex';
       } else {
